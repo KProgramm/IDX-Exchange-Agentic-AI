@@ -19,7 +19,7 @@ Send the printed text back to the user as is. Do not reword it, add listings, or
 - **Send follow-ups through the same command.** "more", "next", "reset", "start over", "homes like the second one" and "what about under $900k?" only work because the session remembers the earlier search. Don't answer them yourself and don't switch to another skill.
 - "the first one" means the first listing in the most recent reply. If the user means an earlier page, they should say "reset" or repeat the search.
 - If the command prints `Sorry, I hit an issue. Please try again.`, pass that to the user. Don't retry in a loop and don't make up an answer. Errors are logged for the owner with secrets removed.
-- The email draft is only a draft: it says "pending approval, not sent". Nothing is ever emailed from here.
+- **Email is draft-only.** "email me a market report for Irvine" saves a draft (one recipient, status pending_approval) and replies with a preview and its id. Nothing is sent until the owner approves: "approve <id>" on WhatsApp (accepted only from the allowlisted number), or `python email_agent/cli.py approve <id>` then `send <id>`. Editing a draft voids its approval. Never approve, send or edit a draft on the user's behalf, and never tell the user an email was sent unless the reply says "Approved and sent".
 
 ## What it handles
 
@@ -29,7 +29,7 @@ Send the printed text back to the user as is. Do not reword it, add listings, or
 | "is Pasadena rising?", "median price in Tustin", "inventory in Irvine" | marketStats | Sold data runs through the date shown in the reply, not today |
 | "homes like the first one", "similar to #368235" | recommendation | Needs a search first; says so if there isn't one |
 | "what does DOM mean", "explain list-to-close" | rag | Answers from the glossary and MLS handbook, with sources |
-| "email me a summary at a@b.com" | emailDraft | Draft only |
+| "email me a market report for Irvine", "email me a digest of homes like the first one", "email a@b.com the property summary for the first one" | emailDraft | Draft only; one recipient; "me" means the default address in .env |
 | "find homes in Pasadena and tell me if prices are rising" | several | Blocks in one reply, search first |
 
 ## Limits

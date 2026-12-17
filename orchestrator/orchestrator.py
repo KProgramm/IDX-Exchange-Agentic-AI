@@ -6,7 +6,7 @@ to the five agents and merges what they return.
     marketStats     market/stats.py             city summary, price trend, inventory
     recommendation  recommend/recommend.py      listings similar to one from the session's last results
     rag             rag/index.py + answer.py    real estate terms, MLS fields, handbook questions
-    emailDraft      (stub)                      builds a draft only. It never sends anything. Real one: Week 11.
+    emailDraft      email_agent/agent.py        saves a draft with status pending_approval. Never approves or sends.
 
 Routing: regex rules first, which cost nothing. Gemini is called only when no rule matches at all (the
 free tier allows 5 calls/minute). A message that matches several intents is "mixed": its agents run in
@@ -217,21 +217,40 @@ def search_agent(ctx):
 
 
 def _trend_headline(t):
-    """One sentence on direction from a price_trend() result. Drops the partial first/last month."""
-    months = t["trend"][1:-1] if len(t["trend"]) >= 8 else t["trend"]
-    if len(months) < 6:
-        return "Not enough monthly data to call a direction."
+    """
+    One sentence on price direction from a price_trend() result, using only COMPLETE calendar months: a month
+    the data starts or ends partway through is left out and named, whatever the length of the data. Compares the
+    last k complete months with the k before (k = 3, or 2 when there are only 4 or 5 complete months).
+    """
+    from market.stats import month_completeness
+
+    trend = t["trend"]
+    flags = month_completeness(t)
+    full = [m for m, ok in zip(trend, flags) if ok]
+    partial = [m["month"] for m, ok in zip(trend, flags) if not ok]
+    if partial and t.get("window_end") and t.get("data_start"):
+        why = {m["month"]: (f"data ends {t['window_end']}" if i == len(trend) - 1 else f"data starts {t['data_start']}")
+               for i, m in enumerate(trend) if m["month"] in partial}
+        note = " " + "; ".join(f"{mo} is left out as partial ({reason})" for mo, reason in why.items()) + "."
+    elif partial:
+        note = " The first and last months are left out in case they are partial."
+    else:
+        note = ""
+
+    k = 3 if len(full) >= 6 else 2 if len(full) >= 4 else 0
+    if not k:
+        return f"Not enough complete months to call a direction ({len(full)} complete; at least 4 are needed).{note}"
 
     def avg(ms):  # sales-weighted
         return sum(m["avg_price"] * m["sales"] for m in ms) / sum(m["sales"] for m in ms)
 
-    recent, before = months[-3:], months[-6:-3]
+    recent, before = full[-k:], full[-2 * k:-k]
     change = (avg(recent) / avg(before) - 1) * 100
     word = "rising" if change > 1 else "falling" if change < -1 else "flat"
-    yoy = months[-1]["yoy_pct"]
-    yoy_txt = f"; {months[-1]['month']} is {yoy:+.1f}% vs a year earlier" if yoy is not None else ""
-    return (f"Prices are {word}: the last 3 full months ({recent[0]['month']} to {recent[-1]['month']}) averaged "
-            f"{change:+.1f}% vs the 3 months before{yoy_txt}.")
+    yoy = full[-1]["yoy_pct"]
+    yoy_txt = f"; {full[-1]['month']} is {yoy:+.1f}% vs a year earlier" if yoy is not None else ""
+    return (f"Prices are {word}: the last {k} complete months ({recent[0]['month']} to {recent[-1]['month']}) averaged "
+            f"{change:+.1f}% vs the {k} months before{yoy_txt}.{note}")
 
 
 def market_agent(ctx):
@@ -298,23 +317,68 @@ def knowledge_agent(ctx):
     return {"text": f"{answer}\n(Sources: {sources})", "data": {"answer": answer, "chunks": chunks}}
 
 
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# A message can name what the email should contain. Each template builds its own content, so the market or
+# recommendation agent that the same words also triggered would only repeat it.
+EMAIL_TEMPLATES = {
+    "market_report": r"\b(?:market|weekly|trend)s? (?:report|summary|update)\b|\breport (?:for|on|about)\b",
+    "digest": r"\b(?:recommendation|similar|digest)\b",
+    "property_card": r"\b(?:property|listing|home) (?:summary|card|details)\b|\bsummary card\b",
+}
+TEMPLATE_REDUNDANT_AGENT = {"market_report": "market", "digest": "recommend"}
+
+
+def email_template(message):
+    """Which template the message asks for ('market_report', 'digest', 'property_card'), or None."""
+    return next((name for name, pattern in EMAIL_TEMPLATES.items() if re.search(pattern, message, re.I)), None)
+
+
 def email_agent(ctx):
-    """DRAFT ONLY. Builds text and returns it for human approval. Nothing here can send: no SMTP, no HTTP."""
-    to = re.search(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", ctx.message)
-    context = "\n\n".join(r["text"] for k, r in ctx.prior.items() if r.get("ok"))
-    lines = ["Hi,", "", "Following up on your request." if not context else "Here is what I found for you:"]
-    if context:
-        lines += ["", context]
-    lines += ["", "Let me know if you'd like to see any of these in person.", "", "Best regards"]
-    draft = {
-        "to": to.group(0) if to else None,
-        "subject": "Your property search follow-up",
-        "body": "\n".join(lines),
-        "request": ctx.message,
+    """
+    DRAFT ONLY. Saves a draft with status pending_approval and returns a preview. This module can't approve or
+    send: it imports draft_email() and nothing else from the email agent. Approval is a separate human step.
+    """
+    from email_agent import templates
+    from email_agent.agent import EmailError, draft_email, preview
+
+    found = {a.lower() for a in EMAIL_RE.findall(ctx.message)}
+    if len(found) > 1:
+        return {"text": "I can only email one person per draft. Tell me which address to use.", "data": None}
+    to = next(iter(found), None) or (os.environ.get("EMAIL_DEFAULT_TO") if re.search(r"\b(me|my|myself)\b", ctx.message, re.I) else None)
+    if not to:
+        return {"text": "Who should I email? Give me one address, like name@example.com.", "data": {"needs": "recipient"}}
+
+    template = email_template(ctx.message)
+    session = get_session(ctx.user_id)
+    try:
+        if template == "market_report":
+            city = ctx.filters().get("city") or session["city"]
+            if not city:
+                return {"text": "Which city should the market report cover?", "data": {"needs": "city"}}
+            built = templates.market_report(city)
+        elif template in ("digest", "property_card"):
+            results = session["last_results"]
+            if not results:
+                return {"text": "I need a listing to work from. Run a search first, then ask me to email it.", "data": None}
+            m = re.search(r"(?:#|\bid\s*|\blisting\s*)(\d+)\b", ctx.message, re.I)
+            pick = next((i for w, i in ORDINALS.items() if re.search(rf"\b{w}\b", ctx.message, re.I)), 0)
+            listing_id = int(m.group(1)) if m else results[min(pick, len(results) - 1)]["id"]
+            built = (templates.recommendation_digest(listing_id) if template == "digest" else templates.property_card(listing_id))
+        else:  # no template asked for: send what the other agents found in this same message
+            context = "\n\n".join(r["text"] for r in ctx.prior.values() if r.get("ok"))
+            if not context:
+                return {"text": "What should the email contain? For example: \"email me a market report for Irvine\".", "data": {"needs": "content"}}
+            built = {"template": None, "subject": "Your property search follow-up",
+                     "body": f"Hi,\n\nHere is what I found for you:\n\n{context}\n\nLet me know if you'd like to see any of these in person."}
+        draft = draft_email(to, built["subject"], built["body"], template=built["template"], requested_by=ctx.user_id)
+    except (EmailError, templates.NoDataError) as e:
+        return {"text": f"I couldn't prepare that email: {e}", "data": None}
+
+    return {
+        "text": f"DRAFT {draft['id']} (pending approval, NOT sent)\n{preview(draft)}\n\n"
+                f"To send it: python email_agent/cli.py approve {draft['id']}  (or reply \"approve {draft['id']}\" on WhatsApp)",
+        "data": {"draft": draft, "status": "pending_approval"},
     }
-    return {"text": f"DRAFT (pending approval, not sent):\nTo: {draft['to'] or '(no recipient given)'}\n"
-                    f"Subject: {draft['subject']}\n\n{draft['body']}",
-            "data": {"draft": draft, "status": "pending_approval"}}
 
 
 AGENTS = {
@@ -353,6 +417,10 @@ def orchestrate(message, user_id, classifier=None, parser=None):
             "reply": "I'm not sure what you're after. I can search listings, give market stats, find similar "
                      "homes, explain real estate terms, or draft an email. Could you rephrase?",
         }
+
+    if "email" in intents:
+        redundant = TEMPLATE_REDUNDANT_AGENT.get(email_template(message))
+        intents = [k for k in intents if k != redundant]  # "email me a market report" needs one agent, not two
 
     ctx = Context(message, user_id, intents, parser)
     first = [k for k in intents if k != "email"]

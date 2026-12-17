@@ -10,6 +10,7 @@ Week 10: terminal chat that goes through the same handler a real WhatsApp messag
 
 import argparse
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -20,10 +21,16 @@ from session.session_store import clear_session  # noqa: E402
 from whatsapp.handler import on_whatsapp_message, session_key  # noqa: E402
 
 
+def show(reply):
+    """Print the reply as WhatsApp will display it: OpenClaw turns **bold** markdown into *bold*."""
+    shown = re.sub(r"\*\*(.+?)\*\*", r"*\1*", reply)
+    print("\n".join("  " + line for line in shown.splitlines()))
+
+
 def turn(message, user):
     print(f"\nYou: {message}")
     print("Bot:")
-    print("\n".join("  " + line for line in on_whatsapp_message(message, user).splitlines()))
+    show(on_whatsapp_message(message, user))
 
 
 def main():
@@ -50,7 +57,7 @@ def main():
             break
         if msg:
             print("Bot:")
-            print("\n".join("  " + line for line in on_whatsapp_message(msg, args.user).splitlines()))
+            show(on_whatsapp_message(msg, args.user))
 
 
 if __name__ == "__main__":

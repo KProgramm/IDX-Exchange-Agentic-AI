@@ -15,7 +15,9 @@ Usage:
     python market/cli.py "San Diego"        (no Gemini calls)
 """
 
+import calendar
 import sys
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -224,6 +226,28 @@ def price_trend(city, property_subtype=DEFAULT_SUBTYPE, months=24, zip_code=None
         "yoy_available": any(m["yoy_pct"] is not None for m in out),  # needs 13+ months of history
         "trend": out,  # first and last month are usually partial (window edges)
     }
+
+
+def month_completeness(t):
+    """
+    For a price_trend() result: one bool per trend entry, True only if the data covers that whole calendar month.
+    A month the data ends in (or starts in) partway through is False, however many months of data there are.
+    If the result has no window dates, only interior months are certain, so the first and last count as partial.
+    """
+    trend = t.get("trend", [])
+    try:
+        start, end = date.fromisoformat(str(t["data_start"])), date.fromisoformat(str(t["window_end"]))
+    except (KeyError, ValueError):
+        return [0 < i < len(trend) - 1 for i in range(len(trend))]
+    # data_start is the exclusive SQL bound when the table goes back further than the window: that day's sales
+    # are not in the data, so a month starting on it is partial too.
+    exclusive = t.get("window_start") == t.get("data_start")
+    flags = []
+    for m in trend:
+        year, month = map(int, m["month"].split("-"))
+        first, last = date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
+        flags.append((first > start if exclusive else first >= start) and last <= end)
+    return flags
 
 
 def inventory(city, property_subtype=DEFAULT_SUBTYPE, months=12, zip_code=None):

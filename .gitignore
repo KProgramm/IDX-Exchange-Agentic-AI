@@ -6,3 +6,6 @@ __pycache__/
 .DS_Store
 .sessions/
 data/embeddings/
+.email_drafts/
+.logs/
+.email_outbox/

@@ -49,8 +49,8 @@ def ok(agent, text, data=None):
 
 rows = [row(i) for i in range(1, 9)]  # 8 rows: more than the cap
 msg = handler.format_for_whatsapp({"results": {"propertySearch": ok("propertySearch", "raw", {"listings": rows, "page": 1})}})
-check("search: at most 5 listings", len(re.findall(r"^\d\. \*", msg, re.M)) == 5)
-check("search: bold 'address, city'", "1. *1 Test Way, Irvine*" in msg)
+check("search: at most 5 listings", len(re.findall(r"^\d\. \*\*", msg, re.M)) == 5)
+check("search: bold 'address, city'", "1. **1 Test Way, Irvine**" in msg)
 check("search: no state or zip in the title", "CA 92618" not in msg and "92618" not in msg)
 check("search: price, beds/baths, sqft, days on market on one line",
       "$1,001,000 | 3 bd / 2.5 ba | 1,800 sqft | 4 days on market" in msg)
@@ -65,7 +65,7 @@ g = handler.format_for_whatsapp({"results": {"propertySearch": ok("propertySearc
 check("search: missing fields say n/a, no crash", "sqft n/a" in g and "days on market n/a" in g and "? bd" in g)
 
 star = handler.format_for_whatsapp({"results": {"propertySearch": ok("propertySearch", "x", {"listings": [row(3, L_Address="9 *Odd* St")], "page": 1})}})
-check("search: a * in an address can't break the bold", "*9 Odd St, Irvine*" in star)
+check("search: a * in an address can't break the bold", "**9 Odd St, Irvine**" in star)
 
 empty = handler.format_for_whatsapp({"results": {"propertySearch": ok("propertySearch", "No active listings match those filters.", {"listings": []})}})
 check("search: no results passes the agent's message through", empty == "No active listings match those filters.")
@@ -87,8 +87,8 @@ rec_data = {
     ],
 }
 rec = handler.format_for_whatsapp({"results": {"recommendation": ok("recommendation", "raw", rec_data)}})
-check("recommend: at most 5, bold address and city", len(re.findall(r"^\d\. \*", rec, re.M)) == 5 and "1. *1 Lookalike Ln, Irvine*" in rec)
-check("recommend: header names the target street only", rec.startswith("*Homes like 270 Lockford*"))
+check("recommend: at most 5, bold address and city", len(re.findall(r"^\d\. \*\*", rec, re.M)) == 5 and "1. **1 Lookalike Ln, Irvine**" in rec)
+check("recommend: header names the target street only", rec.startswith("**Homes like 270 Lockford**"))
 check("recommend: price | beds/baths | sqft | days", "$1,200,000 | 3 bd / 2 ba | 1,700 sqft | 9 days on market" in rec)
 check("recommend: comp verdict is short", "Sold comps: below comps (-10%)" in rec)
 check("recommend: no scores or ids leak", "score" not in rec and "cos" not in rec and "#" not in rec)
@@ -98,9 +98,15 @@ trend = {"has_data": True, "trend": [{"month": f"2025-{m:02d}", "avg_price": 1_0
 summary = {"has_data": True, "city": "Pasadena", "property_subtype": "SFR", "median_close_price": 1_650_000,
            "avg_close_price": 1_900_000, "sold_count": 1234, "avg_dom": 31.4, "window_end": "2025-10-31"}
 mk = handler.format_for_whatsapp({"results": {"marketStats": ok("marketStats", "raw", {"summary": summary, "trend": trend})}})
-check("market: bold title, median, sales and days on market", "*Pasadena market* (SFR)" in mk and "Median sold $1,650,000" in mk
+check("market: bold title, median, sales and days on market", "**Pasadena market** (SFR)" in mk and "Median sold $1,650,000" in mk
       and "1,234 sales | avg 31 days on market" in mk)
 check("market: includes the direction and data end date", "Prices are rising" in mk and "2025-10-31" in mk)
+
+partial_trend = {**trend, "trend": [{"month": f"2025-{m:02d}", "avg_price": 1_000_000 + m * 10_000, "sales": 50, "yoy_pct": None} for m in range(1, 10)],
+                 "data_start": "2025-01-15", "window_end": "2025-09-17", "window_start": "2025-01-01"}
+mkp = handler.format_for_whatsapp({"results": {"marketStats": ok("marketStats", "raw", {"summary": summary, "trend": partial_trend})}})
+check("market: says which months are complete and leaves out the partial last one with the data end date",
+      "complete months (2025-06 to 2025-08)" in mkp and "2025-09 is left out as partial (data ends 2025-09-17)" in mkp and "full" not in mkp)
 
 mixed = handler.format_for_whatsapp({"results": {
     "propertySearch": ok("propertySearch", "x", {"listings": [row(1)], "page": 1}),
@@ -110,7 +116,7 @@ check("mixed: both blocks in order, no '==' headers", mixed.index("Irvine homes"
 part = handler.format_for_whatsapp({"results": {
     "propertySearch": ok("propertySearch", "x", {"listings": [row(1)], "page": 1}),
     "marketStats": {"agent": "marketStats", "ok": False, "text": "marketStats failed: db down", "data": None}}})
-check("partial failure: working block kept, failure named", "*1 Test Way, Irvine*" in part and "market stats" in part and "db down" not in part)
+check("partial failure: working block kept, failure named", "**1 Test Way, Irvine**" in part and "market stats" in part and "db down" not in part)
 
 allfail = handler.format_for_whatsapp({"results": {"propertySearch": {"agent": "propertySearch", "ok": False, "text": "boom", "data": None}}})
 check("every agent failed: the generic error reply", allfail == handler.ERROR_REPLY)
@@ -120,6 +126,13 @@ check("long answers are cut with an ellipsis", len(long) <= handler.MAX_SECTION_
 
 unclear = handler.format_for_whatsapp({"results": {}, "reply": "I'm not sure what you're after."})
 check("unclear intent: the rephrase text passes through", unclear == "I'm not sure what you're after.")
+
+# WhatsApp bold needs **x** here: OpenClaw converts markdown, so a lone *x* would come out italic.
+single = re.compile(r"(?<!\*)\*(?!\*)")
+check("bold: every reply block uses ** (no single-asterisk markup that would turn italic)",
+      not any(single.search(t) for t in (msg, rec, mk, mixed, noted, star)))
+check("bold: **x** is what OpenClaw's converter turns into WhatsApp bold (verified against the installed converter)",
+      "**1 Test Way, Irvine**" in msg)
 
 # ============================================================ 2. error path
 
@@ -205,16 +218,16 @@ for p in patches:
 # --- 3-turn flow for user A
 A = "whatsapp:+14155550001"
 t1 = handler.on_whatsapp_message("Find 3 bed homes in Irvine under 1.5M", A)
-check("turn 1: search shows page 1 listings", "*Irvine homes, page 1*" in t1 and "*101 Test Way, Irvine*" in t1)
+check("turn 1: search shows page 1 listings", "**Irvine homes, page 1**" in t1 and "**101 Test Way, Irvine**" in t1)
 check("turn 1: one parser call, one query", len(parser_calls) == 1 and queries == [("Irvine", 1)])
 
 t2 = handler.on_whatsapp_message("show me more", A)
-check("turn 2: 'show me more' gives page 2", "page 2" in t2 and "*201 Test Way, Irvine*" in t2 and "*101 Test Way" not in t2)
+check("turn 2: 'show me more' gives page 2", "page 2" in t2 and "**201 Test Way, Irvine**" in t2 and "**101 Test Way" not in t2)
 check("turn 2: no new parser call, same filters, page 2", len(parser_calls) == 1 and queries[-1] == ("Irvine", 2))
 
 t3 = handler.on_whatsapp_message("homes like the first one", A)
 check("turn 3: recommends from the first listing last shown (page 2)", rec_calls == [1201])
-check("turn 3: reply is a recommendation block", t3.startswith("*Homes like 201 Test Way*") and "*1 Twin St, Irvine*" in t3)
+check("turn 3: reply is a recommendation block", t3.startswith("**Homes like 201 Test Way**") and "**1 Twin St, Irvine**" in t3)
 check("turn 3: no parser call for a recommend message", len(parser_calls) == 1)
 
 # --- isolation: user B has never searched

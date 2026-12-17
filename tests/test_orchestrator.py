@@ -19,6 +19,9 @@ from orchestrator import orchestrator as orch  # noqa: E402
 from session import session_store as store  # noqa: E402
 
 store.SESSION_DIR = Path(tempfile.mkdtemp())  # keep test sessions out of the real .sessions/
+from email_agent import agent as email_store  # noqa: E402
+
+email_store.DRAFT_DIR = Path(tempfile.mkdtemp())  # the real email agent saves drafts here, never in .email_drafts/
 
 failures = []
 
@@ -215,6 +218,39 @@ check("trend headline says rising", orch._trend_headline({"trend": months}).star
 months = [dict(m, avg_price=p) for m, p in zip(months, [5, 1100, 1100, 1100, 1000, 1000, 1000, 900, 900, 5])]
 check("trend headline says falling", orch._trend_headline({"trend": months}).startswith("Prices are falling"))
 check("trend headline handles thin data", "Not enough" in orch._trend_headline({"trend": months[:4]}))
+
+# --- headline labels the window honestly (Irvine: sold data runs 2026-03-18 to 2026-09-17) ---
+def window_trend(prices, first="2026-03", data_start="2026-03-18", window_end="2026-09-17", window_start="2026-03-01"):
+    y, m = map(int, first.split("-"))
+    out = []
+    for p in prices:
+        out.append({"month": f"{y}-{m:02d}", "sales": 10, "avg_price": p, "yoy_pct": None})
+        m += 1
+        y, m = (y + 1, 1) if m == 13 else (y, m)
+    return {"trend": out, "data_start": data_start, "window_end": window_end, "window_start": window_start}
+
+
+irvine = window_trend([5, 1000, 1000, 1100, 1100, 1200, 5])  # Mar..Sep; both edge months are partial junk values
+h = orch._trend_headline(irvine)
+check("headline: data ends 09-17, so September is not called a full month", "2026-09" not in h.split("(")[1].split(")")[0] and "2026-09 is left out as partial (data ends 2026-09-17)" in h)
+check("headline: the word 'full' is gone; it says 'complete'", "full" not in h and "complete months" in h)
+check("headline: 5 complete months compare 2 vs 2 and name the real range", h.startswith("Prices are rising: the last 2 complete months (2026-07 to 2026-08)") and "vs the 2 months before" in h)
+check("headline: the partial first month is explained too", "2026-03 is left out as partial (data starts 2026-03-18)" in h)
+
+long = window_trend([5] + [1000] * 9 + [1100] * 3 + [7], first="2025-08", data_start="2025-08-12", window_end="2026-09-17")
+hl = orch._trend_headline(long)
+check("headline: 14 months of data, last month still partial: it is excluded (the old rule kept it once there were 8+ months)",
+      "2026-09 is left out as partial" in hl and "(2026-06 to 2026-08)" in hl and hl.startswith("Prices are rising: the last 3 complete months"))
+done = window_trend([1000, 1000, 1000, 1100, 1100, 1100, 1100], data_start="2026-03-01", window_end="2026-09-30", window_start="2026-02-01")
+hd = orch._trend_headline(done)
+check("headline: a window that covers whole months excludes nothing and says nothing about partials", "partial" not in hd and "(2026-07 to 2026-09)" in hd and "last 3 complete" in hd)
+few = window_trend([5, 1000, 1000, 1100])  # Mar..Jun: March is partial, so 3 complete months
+hf = orch._trend_headline(few)
+check("headline: too few complete months says so, with the count", hf.startswith("Not enough complete months") and "3 complete" in hf and "at least 4" in hf)
+check("headline: with no window dates the edges are assumed partial and the sentence says so",
+      "left out in case they are partial" in orch._trend_headline({"trend": months}))
+tight = window_trend([1000, 1000, 1100, 1100], first="2026-04", data_start="2026-04-01", window_end="2026-07-31", window_start="2026-03-01")
+check("headline: exactly 4 complete months is enough (2 vs 2)", "last 2 complete months (2026-06 to 2026-07)" in orch._trend_headline(tight))
 
 print(f"\n{len(failures)} failed" if failures else "\nAll passed")
 sys.exit(1 if failures else 0)

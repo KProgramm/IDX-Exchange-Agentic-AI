@@ -238,11 +238,42 @@ if live:
     check("live: some MoM values computed", any(m["mom_pct"] is not None for m in t["trend"]))
     pz = stats.city_summary("Pasadena", zip_code="91107")
     check("live: Pasadena 91107 is a subset of Pasadena", pz["has_data"] and pz["sold_count"] < stats.city_summary("Pasadena")["sold_count"])
+    check("live: trend carries the window dates month_completeness needs", all(k in t for k in ("data_start", "window_end", "window_start")))
+    import calendar
+    from datetime import date
+
+    end = date.fromisoformat(t["window_end"])
+    ends_on_month_end = end.day == calendar.monthrange(end.year, end.month)[1]
+    check("live: the month the data ends in is complete only if the data reaches its last day",
+          stats.month_completeness(t)[-1] == ends_on_month_end and t["trend"][-1]["month"] == t["window_end"][:7])
     check("live: trend has $/sqft", all(m["avg_price_per_sqft"] for m in t["trend"]))
     check("live: inventory has data", stats.inventory("San Diego")["has_data"])
     check("live: unknown city -> no data", stats.city_summary("Nowhereville")["has_data"] is False)
     condo, sfr = stats.city_summary("Irvine", "Condominium"), stats.city_summary("Irvine")
     check("live: condo and SFR are separate populations", condo["median_close_price"] != sfr["median_close_price"])
+
+# 8. month_completeness: a month is complete only if the data covers all of it.
+def tr(months, **window):
+    return {"trend": [{"month": m} for m in months], **window}
+
+
+M = ["2026-03", "2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09"]
+check("completeness: data ends 09-17, so September is partial; data starts 03-18, so March is too",
+      stats.month_completeness(tr(M, data_start="2026-03-18", window_end="2026-09-17", window_start="2026-03-01")) == [False, True, True, True, True, True, False])
+check("completeness: data ending on the last day of the month makes that month complete",
+      stats.month_completeness(tr(M, data_start="2026-03-18", window_end="2026-09-30"))[-1] is True)
+check("completeness: data ending the day before month end is still partial",
+      stats.month_completeness(tr(M, data_start="2026-03-18", window_end="2026-09-29"))[-1] is False)
+check("completeness: data starting on the 1st (inclusive) makes the first month complete",
+      stats.month_completeness(tr(M, data_start="2026-03-01", window_end="2026-09-30", window_start="2026-02-01")) == [True] * 7)
+check("completeness: data_start equal to the exclusive SQL bound on the 1st leaves that month partial",
+      stats.month_completeness(tr(M, data_start="2026-03-01", window_end="2026-09-30", window_start="2026-03-01"))[0] is False)
+check("completeness: february in a leap year ends on the 29th",
+      stats.month_completeness(tr(["2028-02"], data_start="2028-01-01", window_end="2028-02-28")) == [False]
+      and stats.month_completeness(tr(["2028-02"], data_start="2028-01-01", window_end="2028-02-29")) == [True])
+check("completeness: with no window dates only interior months count",
+      stats.month_completeness(tr(M)) == [False, True, True, True, True, True, False])
+check("completeness: empty trend", stats.month_completeness(tr([])) == [])
 
 print()
 print(f"{len(failures)} failure(s)" if failures else "All checks passed")

@@ -11,7 +11,7 @@ sends back the string it returns.
   "homes like the first one" work because orchestrate() reads and writes that session.
 - Errors: any failure becomes "Sorry, I hit an issue. Please try again." The error is logged with secrets
   and the user's id removed.
-- Formatting: plain text with WhatsApp bold (*like this*), at most 5 listings per reply, numbered so
+- Formatting: plain text; bold is written **like this** because OpenClaw converts markdown (a single *x* would come out italic), at most 5 listings per reply, numbered so
   "the first one" is unambiguous.
 
 CLI (one message, prints the reply; handy for a hook or a webhook that shells out):
@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))  # first, so `orchestrator` and `whatsapp` are our packages even when run as a script
 
 from orchestrator.orchestrator import _trend_headline, orchestrate  # noqa: E402
+from common.redact import scrub  # noqa: E402,F401  (re-exported: tests and server import it from here)
 from search.search_listings import money  # noqa: E402
 
 log = logging.getLogger("whatsapp")
@@ -44,26 +45,6 @@ MAX_REPLY_CHARS = 1800    # about two phone screens; WhatsApp itself allows 4096
 
 
 # ---------------------------------------------------------------- safe logging
-
-_SECRET_ENV = re.compile(r"KEY|PASS|TOKEN|SECRET|HOST|USER|SID", re.I)
-_SECRET_PATTERNS = [
-    re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),                                   # Google API keys
-    re.compile(r"\b(?:sk|pk|key|tok)[-_][A-Za-z0-9_\-]{16,}"),                # generic provider keys
-    re.compile(r"(?i)\b(password|passwd|pwd|token|api[_-]?key|secret|authorization)\b(\s*[=:]\s*|\s+)\S+"),
-    re.compile(r"(?i)\bBearer\s+\S+"),
-]
-
-
-def scrub(text):
-    """Remove secrets from text before it is logged: values of credential-looking env vars, and key patterns."""
-    text = str(text)
-    for name, value in os.environ.items():
-        if value and len(value) >= 4 and _SECRET_ENV.search(name):
-            text = text.replace(value, "[redacted]")
-    for pat in _SECRET_PATTERNS:
-        text = pat.sub(lambda m: (m.group(1) + "=[redacted]") if m.lastindex else "[redacted]", text)
-    return text
-
 
 def session_key(user_id):
     """The id orchestrate() sees. A hash, so distinct WhatsApp ids always get distinct session files."""
@@ -80,6 +61,11 @@ def _log_error(user_id, where, exc=None, detail=None):
 
 def _clean(value):
     return str(value).replace("*", "").strip()
+
+
+def bold(text):
+    """OpenClaw converts markdown before sending: **x** becomes WhatsApp bold, but *x* becomes italics."""
+    return f"**{text}**"
 
 
 def _num(value, digits=0):
@@ -101,7 +87,7 @@ def _card(address, city, price, beds, baths, sqft, dom, n=None):
     facts.append(f"{int(float(s.replace(',', ''))):,} sqft" if s else "sqft n/a")
     d = _num(dom)
     facts.append(f"{d} day{'' if d == '1' else 's'} on market" if d is not None else "days on market n/a")
-    return (f"{n}. " if n else "") + f"*{title}*\n" + " | ".join(facts)
+    return (f"{n}. " if n else "") + f"{bold(title)}\n" + " | ".join(facts)
 
 
 def _from_row(row, n):
@@ -136,7 +122,7 @@ def _search_section(r):
         return _short(r["text"])
     shown = rows[:MAX_LISTINGS]
     city = _clean(rows[0].get("L_City") or "your search")
-    head = f"*{city} homes, page {data.get('page', 1)}*"
+    head = bold(f"{city} homes, page {data.get('page', 1)}")
     if r["text"].startswith("No budget given"):  # keep the "affordable" assumption visible
         head += "\n" + _short(r["text"].split("\n", 1)[0], 160)
     cards = "\n\n".join(_from_row(row, i) for i, row in enumerate(shown, 1))
@@ -151,7 +137,7 @@ def _market_section(r):
     from market.cli import format_inventory
 
     lines = [
-        f"*{s['city']} market* ({s['property_subtype']})",
+        f"{bold(s['city'] + ' market')} ({s['property_subtype']})",
         f"Median sold {money(s['median_close_price'])} | avg {money(s['avg_close_price'])}",
         f"{s['sold_count']:,} sales | avg {s['avg_dom']:.0f} days on market" if s.get("avg_dom") is not None
         else f"{s['sold_count']:,} sales",
@@ -168,7 +154,7 @@ def _recommend_section(r):
     if not isinstance(data, dict) or not data.get("recommendations"):
         return _short(r["text"])
     t = data["target"]
-    lines = [f"*Homes like {_clean(_street(t['address']))}*", ""]
+    lines = [bold(f"Homes like {_clean(_street(t['address']))}"), ""]
     for i, rec in enumerate(data["recommendations"][:MAX_LISTINGS], 1):
         card = _from_rec(rec, i)
         c = rec.get("comps") or {}
@@ -178,13 +164,23 @@ def _recommend_section(r):
     return "\n".join(lines).strip()
 
 
+def _email_section(r):
+    data = r.get("data")
+    d = data.get("draft") if isinstance(data, dict) else None
+    if not d:  # a question ("who should I email?") or a refusal
+        return _short(r["text"])
+    body = _short(d["body"], 420)
+    return (f"{bold('Draft email')} (not sent)\nTo: {d['to']}\nSubject: {d['subject']}\n\n{body}\n\n"
+            f"Reply {bold('approve ' + d['id'])} to send it, or {bold('cancel ' + d['id'])} to discard it.")
+
+
 def _plain_section(r):
     return _short(r["text"])
 
 
 SECTIONS = {
     "propertySearch": _search_section, "marketStats": _market_section,
-    "recommendation": _recommend_section, "rag": _plain_section, "emailDraft": _plain_section,
+    "recommendation": _recommend_section, "rag": _plain_section, "emailDraft": _email_section,
 }
 FRIENDLY = {
     "propertySearch": "the listing search", "marketStats": "the market stats", "recommendation": "similar homes",
@@ -229,12 +225,46 @@ def _user_lock(key):
         return _locks.setdefault(key, threading.Lock())
 
 
+# ---------------------------------------------------------------- email approval
+
+EMAIL_COMMAND = re.compile(r"^\s*(approve|send|cancel)\s+([0-9a-f]{6})\s*[.!]?\s*$", re.I)
+
+
+def is_approver(user_id):
+    """True only for numbers listed in WHATSAPP_APPROVERS (.env). Unset or empty means nobody: it fails closed."""
+    allowed = {re.sub(r"\D", "", n) for n in os.environ.get("WHATSAPP_APPROVERS", "").split(",")} - {""}
+    return re.sub(r"\D", "", str(user_id)) in allowed
+
+
+def _email_command(action, draft_id, user_id):
+    """"approve <id>" / "send <id>" / "cancel <id>". Only an allowlisted number can use them."""
+    from email_agent import agent as mail
+
+    if not is_approver(user_id):
+        _log_error(user_id, "email command refused", detail=f"{action} {draft_id} from a number that isn't an approver")
+        return "Only the owner can approve or cancel emails."
+    try:
+        if action == "cancel":
+            mail.cancel_draft(draft_id)
+            return f"Draft {draft_id} cancelled. Nothing was sent."
+        if action == "approve":  # approve, then send: this message is the explicit approval of the draft shown
+            mail.approve_draft(draft_id, approved_by="whatsapp:" + session_key(user_id)[3:11])
+        sent = mail.send_approved_email(draft_id)
+        return f"Approved and sent to {sent['to']}.\nSubject: {sent['subject']}" if action == "approve" else f"Sent to {sent['to']}."
+    except mail.EmailError as e:
+        return f"Draft {draft_id} was not sent. {e}"
+
+
 def on_whatsapp_message(message, user_id):
     """Handle one incoming WhatsApp text. Always returns a string to send back; never raises."""
     if not isinstance(message, str) or not message.strip():
         return EMPTY_REPLY
     key = session_key(user_id)
     try:
+        cmd = EMAIL_COMMAND.match(message)
+        if cmd:  # handled here, not by orchestrate(): only this layer knows the real WhatsApp number
+            with _user_lock(key):
+                return _email_command(cmd.group(1).lower(), cmd.group(2).lower(), user_id)
         with _user_lock(key):  # two quick messages from one user are handled in order, not interleaved
             result = orchestrate(message.strip(), key)
         for r in (result.get("results") or {}).values():
