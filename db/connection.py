@@ -25,6 +25,9 @@ def query(sql, params=None):
         user=os.environ["MYSQL_USER"],
         password=os.environ["MYSQL_PASSWORD"],
         database=os.environ["MYSQL_DATABASE"],
+        # Pure-Python driver: the C extension (_mysql_connector) segfaulted when the orchestrator's parallel
+        # agents connected from different threads while Gemini's HTTPS client was also running.
+        use_pure=True,
     )
     try:
         cur = conn.cursor(dictionary=True)
