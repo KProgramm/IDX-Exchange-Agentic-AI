@@ -199,6 +199,11 @@ def search_agent(ctx):
     filters = {f: session[f] for f in FILTER_FIELDS}
     rows = search_active_listings(filters, page, PAGE_SIZE)
     if not rows:
+        if page == 1:
+            # An empty search must not leave the previous search's listings behind: "homes like the first one"
+            # would otherwise recommend against a listing the user is no longer looking at. last_page=1 (not 0)
+            # because a search did run, so "more" answers "that's all" instead of "no search yet".
+            update_session(ctx.user_id, {**filters, "last_results": [], "last_page": 1})
         text = ("That's all the listings I have for this search. Say \"reset\" to start a new one." if page > 1
                 else "No active listings match those filters. Try a higher price or fewer requirements.")
         return {"text": note + text, "data": {"listings": []}}

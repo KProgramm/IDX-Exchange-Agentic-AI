@@ -1,0 +1,18 @@
+{
+  "id": "idx-whatsapp-bridge",
+  "name": "IDX WhatsApp Bridge",
+  "description": "Sends the owner's WhatsApp DMs to the local real estate webhook and replies with its answer, bypassing the agent.",
+  "categories": ["other"],
+  "activation": { "onStartup": true },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["secret", "allowedSender"],
+    "properties": {
+      "webhookUrl": { "type": "string", "default": "http://127.0.0.1:8765/message" },
+      "secret": { "type": "string", "minLength": 24 },
+      "allowedSender": { "type": "string", "pattern": "^\\+[1-9][0-9]{6,14}$" },
+      "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120000, "default": 90000 }
+    }
+  }
+}
