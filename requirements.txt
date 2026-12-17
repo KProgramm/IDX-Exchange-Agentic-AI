@@ -1,0 +1,11 @@
+# Pinned from the working .venv (Python 3.13). Only packages this repo imports directly.
+# torch, transformers, scikit-learn, scipy etc. are installed automatically by sentence-transformers.
+aiosmtpd==1.4.6                # local SMTP sink for dev email (email_agent/sink.py)
+google-genai==2.25.0           # Gemini: query parser, router fallback, RAG answers
+mysql-connector-python==26.7.0 # MySQL driver (used with use_pure=True, see docs/design_decisions.md)
+numpy==2.5.3
+pandas==3.0.6
+pydantic==2.13.5               # structured-output schemas for Gemini
+pypdf==7.1.1                   # reads the two PDFs for the RAG index
+python-dotenv==1.2.4           # .env loading in db/ and email_agent/
+sentence-transformers==6.2.0   # local all-MiniLM-L6-v2 embeddings (no paid API)

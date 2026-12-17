@@ -102,6 +102,51 @@ ok_client = mock.Mock()
 ok_client.models.generate_content.return_value = mock.Mock(text=" Days on Market [primer p.6] ")
 check("answer is returned stripped", answer.rag_answer("q", fake_chunks, client=ok_client) == "Days on Market [primer p.6]")
 
+# --- plain text only: no LaTeX, no markdown (the answer is read in a chat app) ---
+check("prompt: tells the model to write plain text, no LaTeX or markdown",
+      "plain text only" in answer.SYSTEM_PROMPT.lower() and "LaTeX" in answer.SYSTEM_PROMPT and "markdown" in answer.SYSTEM_PROMPT)
+check("prompt: money with a dollar sign is explicitly allowed", "$500,000" in answer.SYSTEM_PROMPT)
+sample = r"Based on the provided context, the list-to-close ratio is calculated as $\text{ClosePrice} / \text{ListPrice}$ [primer p.7]."
+check("plain: the real LaTeX answer seen over WhatsApp is cleaned",
+      answer.to_plain_text(sample) == "Based on the provided context, the list-to-close ratio is calculated as ClosePrice / ListPrice [primer p.7].")
+for name, raw, want in [
+    ("display math with frac and times", r"$$\frac{\text{Close}}{\text{List}} \times 100\%$$", "(Close) / (List) x 100%"),
+    ("\\( \\) delimiters and symbols", r"\( a \approx b \leq c \)", "a ~ b <= c"),
+    ("bare LaTeX with no delimiters", r"Ratio = \text{ClosePrice} / \text{ListPrice}", "Ratio = ClosePrice / ListPrice"),
+    ("bold, italic, code and a heading", "# Title\n**Bold** and *italic* and `code`", "Title\nBold and italic and code"),
+    ("markdown bullets become dashes", "* one\n* two", "- one\n- two"),
+    ("code fences", "```text\nA / B\n```", "A / B"),
+]:
+    check(f"plain: {name}", answer.to_plain_text(raw) == want)
+check("plain: money is not mistaken for a math delimiter", answer.to_plain_text("Sold at $500,000, listed at $600,000.") == "Sold at $500,000, listed at $600,000.")
+check("plain: two dollar amounts in one sentence survive", answer.to_plain_text("It went from $500 to $600 [primer p.2]") == "It went from $500 to $600 [primer p.2]")
+check("plain: an escaped dollar is kept as a dollar", answer.to_plain_text(r"costs \$5 and \$6") == "costs $5 and $6")
+check("plain: citations in [brackets] are untouched", answer.to_plain_text("DOM [primer p.6] and [schema_reference]") == "DOM [primer p.6] and [schema_reference]")
+check("plain: already-plain text is unchanged", answer.to_plain_text("Days on Market is the count of days. [primer p.6]") == "Days on Market is the count of days. [primer p.6]")
+latex_client = mock.Mock()
+latex_client.models.generate_content.return_value = mock.Mock(text="**List-to-close** is $\\text{ClosePrice} / \\text{ListPrice}$ [primer p.7]")
+check("plain: rag_answer() strips whatever the model returns", answer.rag_answer("q", fake_chunks, client=latex_client) == "List-to-close is ClosePrice / ListPrice [primer p.7]")
+
+# --- one "Sources:" line only: the model's own is dropped, the caller adds the real one ---
+check("prompt: tells the model not to add its own Sources line", "do not add a \"Sources:\"" in answer.SYSTEM_PROMPT)
+for name, raw, want in [
+    ("a trailing Sources line", "DOM is days on market [primer p.6].\nSources: [primer p.6]", "DOM is days on market [primer p.6]."),
+    ("after a blank line", "DOM is days on market [primer p.6].\n\nSources: [primer p.6], [market_summaries]", "DOM is days on market [primer p.6]."),
+    ("singular, any case, bold", "Answer [primer p.6].\n**Source:** primer", "Answer [primer p.6]."),
+    ("a Sources header with a list under it", "Answer [primer p.6].\nSources:\n- [primer p.6]\n- [market_summaries]", "Answer [primer p.6]."),
+    ("References: is treated the same", "Answer [primer p.6].\nReferences: [primer p.6]", "Answer [primer p.6]."),
+]:
+    check(f"sources: {name}", answer.strip_sources_line(name and raw) == want)
+check("sources: inline citations in the sentences are kept", answer.strip_sources_line("A [primer p.6] and B [schema_reference].") == "A [primer p.6] and B [schema_reference].")
+check("sources: a sentence that merely mentions sources is kept", answer.strip_sources_line("Data sources: vary by MLS. More text follows here.\nAnd a second line.") == "Data sources: vary by MLS. More text follows here.\nAnd a second line.")
+check("sources: 'Sources:' in the middle followed by prose is kept (only a trailing list is dropped)",
+      answer.strip_sources_line("Intro.\nSources: see below\nThen a real paragraph of explanation.") == "Intro.\nSources: see below\nThen a real paragraph of explanation.")
+check("sources: text with none is unchanged", answer.strip_sources_line("Plain answer [primer p.6].") == "Plain answer [primer p.6].")
+src_client = mock.Mock()
+src_client.models.generate_content.return_value = mock.Mock(text="**List-to-close** is ClosePrice / ListPrice [primer p.3].\n\nSources: [primer p.3], [market_summaries]")
+check("sources: rag_answer() returns the answer without the model's Sources line",
+      answer.rag_answer("q", fake_chunks, client=src_client) == "List-to-close is ClosePrice / ListPrice [primer p.3].")
+
 # --- CLI: on 429 it exits non-zero and still prints the chunks ---
 scored = [{**c, "score": 0.5} for c in fake_chunks]
 out, err = io.StringIO(), io.StringIO()

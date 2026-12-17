@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))  # so `from db.connection import query` works when
 
 from db.connection import query  # noqa: E402
 from embeddings.build_index import MODEL_NAME, OUT_DIR, clean_remarks  # noqa: E402
-from search.search_listings import MAX_LIMIT, PUBLIC_COLUMNS  # noqa: E402
+from search.search_listings import MAX_LIMIT, PUBLIC_COLUMNS, build_where  # noqa: E402
 
 DETAIL_COLUMNS = PUBLIC_COLUMNS + ["L_Remarks"]
 
@@ -55,9 +55,16 @@ def _model(name):
     return SentenceTransformer(name)
 
 
-def search(text, top_k=5):
-    """Return up to top_k listing dicts (best first), each with a 'similarity' score."""
+def search(text, top_k=5, filters=None, offset=0):
+    """
+    Up to top_k listing dicts (best first), each with a 'similarity' score.
+
+    filters: the same dict the structured search takes (city, max_price, min_beds...). With filters, only listings
+    that pass them are ranked, so "in Pasadena" means Pasadena and not "whatever is closest statewide". Listings
+    with no remarks vector can't be ranked and are left out. offset skips the first N results (for "more").
+    """
     top_k = max(1, min(int(top_k), MAX_LIMIT))
+    offset = max(0, int(offset))
     cleaned = clean_remarks(text or "")
     if not cleaned:
         raise ValueError("Search text is empty.")
@@ -70,9 +77,16 @@ def search(text, top_k=5):
     qvec = model.encode(cleaned, normalize_embeddings=True).astype(np.float32)
     scores = vectors @ qvec  # one dot product against the whole matrix
 
-    k = min(top_k, len(scores))
-    top = np.argpartition(-scores, k - 1)[:k]  # unordered top k, O(n)
-    top = top[np.argsort(-scores[top])]  # then order just those k
+    if filters and any(v is not None for v in filters.values()):
+        conds, params = build_where(filters)  # same WHERE as propertySearch, so both agree on what "matches" means
+        allowed = {r["id"] for r in query(f"SELECT id FROM rets_property WHERE {' AND '.join(conds)}", params)}
+        scores = np.where(np.fromiter((i in allowed for i in ids), dtype=bool, count=len(ids)), scores, -np.inf)
+
+    n = min(offset + top_k, int(np.isfinite(scores).sum()))
+    if n <= offset:
+        return []
+    top = np.argpartition(-scores, n - 1)[:n]  # unordered best n, O(n)
+    top = top[np.argsort(-scores[top])][offset:]  # order them, then drop the pages already shown
 
     top_ids = [ids[i] for i in top]
     similarity = {ids[i]: float(scores[i]) for i in top}

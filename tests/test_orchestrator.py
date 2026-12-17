@@ -252,5 +252,129 @@ check("headline: with no window dates the edges are assumed partial and the sent
 tight = window_trend([1000, 1000, 1100, 1100], first="2026-04", data_start="2026-04-01", window_end="2026-07-31", window_start="2026-03-01")
 check("headline: exactly 4 complete months is enough (2 vs 2)", "last 2 complete months (2026-06 to 2026-07)" in orch._trend_headline(tight))
 
+# --- the knowledge reply has exactly one "Sources:" line, the orchestrator's ---
+model_reply = mock.Mock(text="List-to-close is ClosePrice divided by ListPrice [primer p.3].\n\nSources: [primer p.3], [market_summaries]")
+fake_genai_client = mock.Mock()
+fake_genai_client.models.generate_content.return_value = model_reply
+chunks = [{"source": "primer", "page": 3, "text": "t", "score": 0.9}, {"source": "market_summaries", "page": None, "text": "t", "score": 0.8}]
+with mock.patch("rag.index.retrieve", return_value=chunks), mock.patch("rag.answer.genai.Client", return_value=fake_genai_client), \
+        mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key-not-real"}):
+    know = orch.knowledge_agent(orch.Context("what does list-to-close mean", "k1", ["knowledge"]))
+check("knowledge: the model's own Sources line is gone", know["text"].count("Sources:") == 1 and "Sources: [primer p.3]" not in know["text"])
+check("knowledge: the orchestrator's line is the one left, and the inline citation is kept",
+      know["text"].endswith("(Sources: market_summaries, primer)") and "[primer p.3]" in know["text"].split("\n")[0])
+
+# --- descriptive free text routes to semantic search; structured filters stay with propertySearch ---
+DESC = "home with a quiet street and a big backyard for kids in Pasadena"
+check("route: the capstone description goes to semanticSearch by rule (no Gemini)", orch.route(DESC, classifier=lambda m: 1 / 0) == (["semantic"], "rules"))
+check("route: 'find' + description is semantic only, not also propertySearch",
+      orch.rule_intents("Find me a cozy craftsman house near the park in Tustin") == ["semantic"])
+check("route: description + price/beds still goes to semantic (it applies those filters itself)",
+      orch.rule_intents("Find a 3 bed house with a big backyard in Irvine under 1.5M") == ["semantic"])
+check("route: structured query stays propertySearch", orch.rule_intents("Find 3 bed homes in Irvine under 1.5M") == ["search"])
+check("route: pool and view are filters, not descriptions", orch.rule_intents("Find homes with a pool and a view in Irvine under 2M") == ["search"])
+check("route: 'more', 'reset' are untouched", orch.route("more") == (["search"], "rules") and orch.route("reset") == (["search"], "rules"))
+check("route: 'homes like the second one' is a recommendation, not a description", orch.rule_intents("homes like the second one") == ["recommend"])
+check("route: a definition of a descriptive word is knowledge, not a search",
+      orch.rule_intents("what does cul-de-sac mean") == ["knowledge"] and orch.rule_intents("what is a fixer upper home") == ["knowledge"])
+check("route: a descriptive word with no home noun is not a search", orch.rule_intents("the quiet is nice") == [])
+check("route: description + market question runs both, in order",
+      orch.rule_intents("Find a quiet home with a big backyard in Pasadena and tell me if prices are rising") == ["semantic", "market"])
+check("route: description + email still drafts", orch.rule_intents("email me homes with a big backyard in Pasadena") == ["semantic", "email"])
+check("route: unclear still unclear", orch.route("hello there", classifier=lambda m: []) == ([], "unclear"))
+check("route: the Gemini fallback may now also return 'semantic'", orch.route("zzz", classifier=lambda m: ["semantic"]) == (["semantic"], "gemini"))
+check("label: the agent is named semanticSearch", orch.AGENT_NAMES["semantic"] == "semanticSearch" and "semantic" in orch.AGENTS)
+
+sem_calls = []
+
+
+def listing_row(i, city="Pasadena"):
+    return {"id": 7000 + i, "L_Address": f"{i} Quiet Ct", "L_City": city, "L_State": "CA", "L_Zip": "91101", "L_Type_": "SingleFamilyResidence",
+            "L_SystemPrice": 900_000 + i, "L_Keyword2": 3, "LM_Dec_3": 2.0, "LM_Int2_3": 1500, "AssociationFee": None, "DaysOnMarket": 5,
+            "PoolPrivateYN": "0", "ViewYN": "0", "PhotoCount": 9, "L_Remarks": "very long remarks " * 50, "similarity": 0.7}
+
+
+def fake_semantic_search(text, top_k=5, filters=None, offset=0):
+    sem_calls.append({"text": text, "top_k": top_k, "filters": dict(filters or {}), "offset": offset})
+    if (filters or {}).get("city") == "Nowhere" or offset >= 10:
+        return []
+    return [listing_row(offset + i, (filters or {}).get("city") or "Anytown") for i in range(1, 6)]
+
+
+def city_parser(message):
+    f = {k: None for k in store.FILTER_FIELDS}
+    f["city"] = "Pasadena" if "pasadena" in message.lower() else "Nowhere" if "nowhere" in message.lower() else None
+    f["max_price"] = 1_200_000 if "1.2m" in message.lower() else None
+    return f
+
+
+with mock.patch("embeddings.store.search", fake_semantic_search):
+    out = orch.semantic_agent(orch.Context(DESC, "sem1", ["semantic"], parser=city_parser))
+    check("semantic: asks the index for 5 results, the whole message as the query, restricted to the parsed city",
+          sem_calls[-1]["text"] == DESC and sem_calls[-1]["top_k"] == 5 and sem_calls[-1]["filters"]["city"] == "Pasadena" and sem_calls[-1]["offset"] == 0)
+    sess = store.get_session("sem1")
+    check("semantic: results are saved to the session for 'homes like the second one'",
+          [r["id"] for r in sess["last_results"]] == [7001, 7002, 7003, 7004, 7005] and sess["last_page"] == 1 and sess["city"] == "Pasadena")
+    check("semantic: the long remarks are not stored in the session", all("L_Remarks" not in r for r in sess["last_results"]))
+    check("semantic: the description is remembered so 'more' can continue it", sess["semantic_query"] == DESC)
+    check("semantic: data carries listings, page and the semantic flag", out["data"]["semantic"] is True and len(out["data"]["listings"]) == 5 and out["data"]["page"] == 1)
+    check("semantic: text lists cards and says how to continue", "Best matches in Pasadena" in out["text"] and "1 Quiet Ct" in out["text"] and "\"more\"" in out["text"])
+
+    parser_boom = lambda m: 1 / 0
+    out = orch.search_agent(orch.Context("show me more", "sem1", ["search"], parser=parser_boom))
+    check("semantic 'more': next page of the same description, same filters, no parser call",
+          sem_calls[-1]["offset"] == 5 and sem_calls[-1]["text"] == DESC and sem_calls[-1]["filters"]["city"] == "Pasadena" and out["data"]["page"] == 2)
+    check("semantic 'more': page 2 is the new current results", store.get_session("sem1")["last_page"] == 2 and store.get_session("sem1")["last_results"][0]["id"] == 7006)
+    out = orch.search_agent(orch.Context("more", "sem1", ["search"], parser=parser_boom))
+    check("semantic 'more': past the last page says that's all and keeps the last results",
+          "That's all the matches" in out["text"] and store.get_session("sem1")["last_results"][0]["id"] == 7006)
+
+    with mock.patch("recommend.recommend.recommend", lambda lid, top_k=5, mode="hybrid": (_ for _ in ()).throw(RuntimeError(f"asked for {lid}"))):
+        out = orch.run_agent("recommend", orch.Context("homes like the second one", "sem1", ["recommend"]))
+    check("semantic -> recommend: 'the second one' is the second description-search result",
+          out["ok"] is False and "asked for 7007" in out["error"])
+
+    # a structured search afterwards leaves semantic mode
+    with mock.patch("search.search_listings.search_active_listings", lambda f, page, n: [listing_row(50 + i) for i in range(1, 4)]):
+        orch.search_agent(orch.Context("Find 3 bed homes in Pasadena under 1.2M", "sem1", ["search"], parser=city_parser))
+    check("structured search after a semantic one clears semantic mode", store.get_session("sem1")["semantic_query"] is None)
+
+    n_before = len(sem_calls)
+    with mock.patch("search.search_listings.search_active_listings", lambda f, page, n: [listing_row(60 + i) for i in range(1, 6)]):
+        orch.search_agent(orch.Context("more", "sem1", ["search"], parser=parser_boom))
+    check("'more' after a structured search is the structured next page, not a semantic one", len(sem_calls) == n_before)
+
+    # empty description search clears the previous results (the Week 4 bug, semantic flavour)
+    store.update_session("sem2", {"city": "Pasadena", "last_results": [{"id": 1}], "last_page": 1})
+    out = orch.semantic_agent(orch.Context("a quiet home with a big yard in Nowhere", "sem2", ["semantic"], parser=city_parser))
+    check("semantic: no match says so, and clears last_results", "No active listings match that description" in out["text"] and store.get_session("sem2")["last_results"] == [])
+
+    out = orch.semantic_agent(orch.Context("a quiet home with a big backyard", "sem3", ["semantic"], parser=lambda m: {k: None for k in store.FILTER_FIELDS}))
+    check("semantic: no city means statewide results with a tip, not a dead end", "Best matches in California" in out["text"] and "add a city" in out["text"].lower()
+          and sem_calls[-1]["filters"]["city"] is None)
+    out = orch.semantic_agent(orch.Context("a quiet 1.2M home with a big backyard in Pasadena", "sem4", ["semantic"], parser=city_parser))
+    check("semantic: price from the same message is applied as a filter", sem_calls[-1]["filters"]["max_price"] == 1_200_000)
+
+    check("filters_note: lists what is in force, city excluded",
+          orch.filters_note({"city": "Pasadena", "max_price": 1_200_000, "min_beds": 3, "pool": True, "view": False, "min_baths": None,
+                             "min_sqft": None, "property_type": None, "max_hoa": None}) == "under $1,200,000, 3+ beds, pool, no view"
+          and orch.filters_note({f: None for f in store.FILTER_FIELDS}) == "" and orch.filters_note({**{f: None for f in store.FILTER_FIELDS}, "city": "X"}) == "")
+    store.update_session("sem7", {"city": "Pasadena", "max_price": 900_000, "pool": True})
+    out = orch.semantic_agent(orch.Context("a quiet home with a big backyard", "sem7", ["semantic"], parser=lambda m: {k: None for k in store.FILTER_FIELDS}))
+    check("semantic: filters carried over from earlier turns are applied AND announced (no silent narrowing)",
+          sem_calls[-1]["filters"]["max_price"] == 900_000 and sem_calls[-1]["filters"]["pool"] is True
+          and "Using your filters: under $900,000, pool" in out["text"] and out["data"]["filters_note"] == "under $900,000, pool")
+    out = orch.semantic_agent(orch.Context("a quiet home with a big backyard in Pasadena", "sem8", ["semantic"], parser=city_parser))
+    check("semantic: no filters beyond the city, no note", "Using your filters" not in out["text"])
+
+    # end to end through orchestrate(): one parser call, one agent, a reply that names semanticSearch
+    parser_calls = []
+    out = orch.orchestrate(DESC, "sem5", parser=lambda m: (parser_calls.append(m), city_parser(m))[1])
+    check("orchestrate: description -> intent semantic, agent semanticSearch, routed by rules",
+          out["intent"] == "semantic" and out["routing"] == "rules" and list(out["results"]) == ["semanticSearch"] and out["results"]["semanticSearch"]["ok"])
+    check("orchestrate: exactly one parser (Gemini) call", len(parser_calls) == 1)
+    out = orch.orchestrate("Find me a quiet home with a big backyard in Pasadena and tell me if prices are rising", "sem6", parser=city_parser)
+    check("orchestrate: description + market run as separate sections, semantic first", list(out["results"])[:2] == ["semanticSearch", "marketStats"])
+
 print(f"\n{len(failures)} failed" if failures else "\nAll passed")
 sys.exit(1 if failures else 0)

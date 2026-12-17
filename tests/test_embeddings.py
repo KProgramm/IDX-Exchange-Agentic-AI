@@ -226,6 +226,48 @@ for bad in ("", "   ", "\r\n\t  ", None):
     check(f"empty query {bad!r} rejected", msg is not None and "empty" in msg.lower())
     check(f"empty query {bad!r} never reaches model or DB", not guard_model.encoded and not guard_db.calls)
 
+# ---------------------------------------------------------------- 7b. search with filters and offset (used by the orchestrator)
+class FilterDB:
+    """Mocks store.query for filtered searches: one call lists the ids that pass the filters, one hydrates the page."""
+
+    def __init__(self, allowed):
+        self.allowed, self.calls = allowed, []
+
+    def __call__(self, sql, params=None):
+        self.calls.append((sql, list(params or [])))
+        if sql.startswith("SELECT id FROM rets_property WHERE"):
+            return [{"id": i} for i in self.allowed]
+        return [full_row(id=i, L_Address=f"{i} Main St") for i in reversed(params)]
+
+
+def run_filtered(filters, top_k=5, offset=0, allowed=(10, 40, 50)):
+    db = FilterDB(allowed)
+    with mock.patch.object(store, "load_index", return_value=(MATRIX, IDS, META)), \
+         mock.patch.object(store, "_model", return_value=FakeModel(3, {"charming home": QVEC})), \
+         mock.patch.object(store, "query", db):
+        return store.search("charming home", top_k, filters=filters, offset=offset), db
+
+
+res, db = run_filtered({"city": "Pasadena", "max_price": None})
+check("filters: only listings that pass the filters are ranked (30 and 20 are closer but excluded)", [r["id"] for r in res] == [50, 10, 40])
+check("filters: they use the same WHERE as propertySearch (Active + city), with the value as a parameter",
+      "L_Status = 'Active'" in db.calls[0][0] and "L_City = %s" in db.calls[0][0] and db.calls[0][1] == ["Pasadena"] and "Pasadena" not in db.calls[0][0])
+check("filters: hydration asks only for the page", sorted(db.calls[1][1]) == [10, 40, 50])
+res, _ = run_filtered({"city": "Pasadena"}, top_k=2)
+check("filters: top_k applies after filtering", [r["id"] for r in res] == [50, 10])
+res, db = run_filtered({"city": "Pasadena"}, top_k=2, offset=2)
+check("offset: page 2 continues where page 1 stopped", [r["id"] for r in res] == [40] and sorted(db.calls[1][1]) == [40])
+res, _ = run_filtered({"city": "Pasadena"}, top_k=2, offset=3)
+check("offset: past the end returns nothing, no hydration query", res == [])
+res, db = run_filtered({"city": "Pasadena"}, allowed=())
+check("filters: nothing passes them -> empty, no hydration query", res == [] and len(db.calls) == 1)
+res, db = run_filtered({"city": None, "max_price": None, "pool": None})
+check("filters: all-None filters means no filtering, one query", [r["id"] for r in res] == [30, 50, 20, 10, 40] and len(db.calls) == 1)
+res, db = run_filtered(None, top_k=3, offset=1)
+check("offset without filters works too", [r["id"] for r in res] == [50, 20, 10] and len(db.calls) == 1)
+res, db = run_filtered({"city": "Pasadena"}, allowed=(20, 999))
+check("filters: an id in the table but not in the index can't be ranked", [r["id"] for r in res] == [20])
+
 # ---------------------------------------------------------------- 8. load_index validation
 def write_index(directory, vectors=MATRIX, ids=IDS, meta=META):
     directory = Path(directory)

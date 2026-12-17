@@ -264,6 +264,53 @@ for m in ("Find homes in Irvine under 1.5M", "more", "more"):
     handler.on_whatsapp_message(m, D)
 check("running out of pages keeps the last page's results", len(store.get_session(handler.session_key(D))["last_results"]) == 5)
 
+# --- description search over WhatsApp: results saved to the session, so "homes like the second one" works on them ---
+sem_calls = []
+
+
+def fake_semantic(text, top_k=5, filters=None, offset=0):
+    sem_calls.append((text, dict(filters or {}), offset))
+    city = (filters or {}).get("city") or "Anytown"
+    return [row(8000 + offset + i, city=city, L_Remarks="secret remarks text", similarity=0.7) for i in range(1, 6)]
+
+
+with mock.patch("embeddings.store.search", fake_semantic):
+    F = "whatsapp:+14155550006"
+    d1 = handler.on_whatsapp_message("home with a quiet street and a big backyard for kids in Irvine", F)
+    check("semantic turn 1: routed to description search with the city as a filter, query is the message",
+          sem_calls[-1][0].startswith("home with a quiet street") and sem_calls[-1][1]["city"] == "Irvine" and sem_calls[-1][2] == 0)
+    check("semantic turn 1: bold header and five bold-address cards",
+          d1.startswith("**Best matches in Irvine**") and len(re.findall(r"^\d\. \*\*", d1, re.M)) == 5 and "**8001 Test Way, Irvine**" in d1)
+    check("semantic turn 1: no scores or remarks leak into the reply", "similarity" not in d1 and "0.7" not in d1 and "secret remarks" not in d1)
+    check("semantic turn 1: not sent to the structured search (no 'homes, page 1' header)", "homes, page" not in d1)
+
+    before = list(rec_calls)
+    d2 = handler.on_whatsapp_message("homes like the second one", F)
+    check("semantic turn 2: 'the second one' means the second description-search result", rec_calls[len(before):] == [9002])
+    check("semantic turn 2: reply is a recommendation block", d2.startswith("**Homes like 2 Test Way**"))
+
+    d3 = handler.on_whatsapp_message("show me more", F)
+    check("semantic turn 3: 'more' continues the description search (offset 5, same city)", sem_calls[-1][2] == 5 and sem_calls[-1][1]["city"] == "Irvine")
+    check("semantic turn 3: page 2 header and listings", d3.startswith("**Best matches in Irvine, page 2**") and "**8006 Test Way, Irvine**" in d3)
+    stored = store.get_session(handler.session_key(F))["last_results"]
+    check("semantic turn 3: the session now points at page 2", stored[0]["id"] == 9006 and all("L_Remarks" not in r for r in stored))
+    d4 = handler.on_whatsapp_message("homes like the first one", F)
+    check("semantic turn 4: 'the first one' is page 2's first result", rec_calls[-1] == 9006)
+
+    G = "whatsapp:+14155550007"
+    handler.on_whatsapp_message("Find 3 bed homes in Irvine under 1.5M", G)
+    n = len(sem_calls)
+    handler.on_whatsapp_message("show me more", G)
+    check("a structured search is not captured by the description path", len(sem_calls) == n)
+
+    store.update_session(handler.session_key("whatsapp:+14155550009"), {"city": "Irvine", "max_price": 1_500_000, "min_beds": 3})
+    n1 = handler.on_whatsapp_message("a cozy house with a big backyard", "whatsapp:+14155550009")
+    check("semantic: earlier filters are shown in the WhatsApp reply", "Using your filters: under $1,500,000, 3+ beds" in n1 and n1.startswith("**Best matches in Irvine**"))
+
+    H = "whatsapp:+14155550008"
+    h1 = handler.on_whatsapp_message("a cozy house with a big backyard", H)
+    check("semantic with no city: statewide header and a tip", h1.startswith("**Best matches in California**") and "add a city" in h1.lower())
+
 for p in patches:
     p.stop()
 

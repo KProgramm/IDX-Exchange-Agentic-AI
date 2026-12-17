@@ -33,6 +33,7 @@ def new_session():
         "last_page": 0,         # 0 = no search has run yet
         "conversation_step": 0,  # how many questions we have asked so far
         "asked_followup": False,  # the optional beds/type question was already asked
+        "semantic_query": None,   # set while the last results came from a description search, so "more" continues it
         "updated_at": time.time(),
     }
 

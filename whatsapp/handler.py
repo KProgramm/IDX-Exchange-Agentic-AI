@@ -122,11 +122,19 @@ def _search_section(r):
         return _short(r["text"])
     shown = rows[:MAX_LISTINGS]
     city = _clean(rows[0].get("L_City") or "your search")
-    head = bold(f"{city} homes, page {data.get('page', 1)}")
+    page = data.get("page", 1)
+    if data.get("semantic"):  # a description search: ranked by meaning, not a filter list
+        where = _clean((data.get("filters") or {}).get("city") or "California")
+        head = bold(f"Best matches in {where}" + (f", page {page}" if page > 1 else ""))
+    else:
+        head = bold(f"{city} homes, page {page}")
+    if data.get("filters_note"):  # a description search still honours the filters from earlier turns: say which
+        head += f"\nUsing your filters: {data['filters_note']}. Say \"reset\" to start over."
     if r["text"].startswith("No budget given"):  # keep the "affordable" assumption visible
         head += "\n" + _short(r["text"].split("\n", 1)[0], 160)
     cards = "\n\n".join(_from_row(row, i) for i, row in enumerate(shown, 1))
-    return f"{head}\n\n{cards}\n\nReply \"more\" for the next page, or \"homes like the first one\"."
+    tip = "\nTip: add a city to narrow this down." if data.get("semantic") and not (data.get("filters") or {}).get("city") else ""
+    return f"{head}\n\n{cards}\n\nReply \"more\" for the next page, or \"homes like the first one\".{tip}"
 
 
 def _market_section(r):
@@ -179,11 +187,11 @@ def _plain_section(r):
 
 
 SECTIONS = {
-    "propertySearch": _search_section, "marketStats": _market_section,
+    "propertySearch": _search_section, "semanticSearch": _search_section, "marketStats": _market_section,
     "recommendation": _recommend_section, "rag": _plain_section, "emailDraft": _email_section,
 }
 FRIENDLY = {
-    "propertySearch": "the listing search", "marketStats": "the market stats", "recommendation": "similar homes",
+    "propertySearch": "the listing search", "semanticSearch": "the description search", "marketStats": "the market stats", "recommendation": "similar homes",
     "rag": "that answer", "emailDraft": "the email draft",
 }
 

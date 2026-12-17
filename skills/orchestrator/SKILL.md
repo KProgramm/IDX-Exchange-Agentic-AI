@@ -25,6 +25,7 @@ Send the printed text back to the user as is. Do not reword it, add listings, or
 
 | User says | Agent | Notes |
 |---|---|---|
+| "a home with a quiet street and a big backyard for kids in Pasadena" | semanticSearch | Describes what the home is like; ranked by meaning within any city or price stated. Results are saved, so "homes like the second one" and "more" work |
 | "3 bed homes in Irvine under 1.5M", "more", "reset" | propertySearch | 5 listings per page; "affordable" with no number uses the city's median sold price and says so |
 | "is Pasadena rising?", "median price in Tustin", "inventory in Irvine" | marketStats | Sold data runs through the date shown in the reply, not today |
 | "homes like the first one", "similar to #368235" | recommendation | Needs a search first; says so if there isn't one |

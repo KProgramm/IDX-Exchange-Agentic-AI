@@ -1,8 +1,9 @@
 """
 Week 9: multi-agent orchestrator. One entry point, orchestrate(message, user_id), that routes a message
-to the five agents and merges what they return.
+to the six agents and merges what they return.
 
     propertySearch  search/search_listings.py   active listings (parser -> filters -> SQL)
+    semanticSearch  embeddings/store.py         free-text descriptions ("quiet street, big backyard") ranked by meaning
     marketStats     market/stats.py             city summary, price trend, inventory
     recommendation  recommend/recommend.py      listings similar to one from the session's last results
     rag             rag/index.py + answer.py    real estate terms, MLS fields, handbook questions
@@ -40,9 +41,9 @@ from session.session_store import FILTER_FIELDS, clear_session, get_session, mer
 # google-genai logs a harmless "Direct use of automatic function calling" warning on every call.
 logging.getLogger("google_genai.models").setLevel(logging.ERROR)
 
-AGENTS_ORDER = ["search", "market", "recommend", "knowledge", "email"]  # also the order sections are merged in
+AGENTS_ORDER = ["search", "semantic", "market", "recommend", "knowledge", "email"]  # also the order sections are merged in
 AGENT_NAMES = {
-    "search": "propertySearch", "market": "marketStats", "recommend": "recommendation",
+    "search": "propertySearch", "semantic": "semanticSearch", "market": "marketStats", "recommend": "recommendation",
     "knowledge": "rag", "email": "emailDraft",
 }
 MIN_PRICE = 10_000  # list prices below this are placeholders in rets_property
@@ -68,6 +69,28 @@ RULES = {
         r"|\b(?:under|below|less than|up to)\s*\$?\d"
     ),
 }
+# A descriptive request ("home with a quiet street and a big backyard for kids") is about what a place is like, so
+# it goes to semantic search over listing remarks. Hard filters (beds, price, pool, view, HOA...) stay with
+# propertySearch: "pool" and "view" are deliberately NOT here, because they are columns, not descriptions.
+DESCRIPTORS = re.compile(
+    r"\b(?:quiet|peaceful|cul[- ]de[- ]sac|tree[- ]lined|(?:back|front)?yards?|gardens?|patio|kids?|children|family[- ]friendly"
+    r"|dogs?|pets?|charming|cozy|craftsman|farmhouse|modern|updated|remodel\w*|renovated|turn[- ]?key|fixer\W?upper"
+    r"|open[- ]concept|natural light|light[- ]filled|bright|sunny|walkable|walking distance|neighborhoods?|vibe"
+    r"|entertaining|home office|guest house|mother[- ]in[- ]law|mountain|ocean|lake"
+    r"|(?:near|close to|next to) (?:the )?(?:schools?|parks?|beach|shops?|downtown|freeway|transit)"
+    r"|(?:great|perfect|ideal|good) for)\b", re.I)
+LISTING_NOUN = re.compile(r"\b(?:homes?|houses?|places?|condos?|townhomes?|townhouses?|propert(?:y|ies)|listings?|apartments?|spots?)\b", re.I)
+
+
+# "what is a fixer upper home" asks what a term means; it is not a request for fixer-uppers.
+DEFINITION_QUESTION = re.compile(r"^\s*(?:what(?:'s| is| are| does| do)\b|explain\b|define\b|definition of\b|difference between\b)", re.I)
+
+
+def is_descriptive(message):
+    """True for a free-text description of a home, not a bare filter and not a question about a term."""
+    return bool(DESCRIPTORS.search(message) and LISTING_NOUN.search(message))
+
+
 DEFINITIONAL = re.compile(r"\bmean|\bdefin|\bstand for|\bexplain\b|\bdifference between\b", re.I)
 # Market words that are also glossary terms ("days on market", "median"...) don't prove the user wants statistics.
 STRONG_MARKET = re.compile(r"\b(?:(?<!on )market\b(?! mean)|trends?|trending|rising|falling|appreciat\w*|depreciat\w*|prices? (?:are |is )?(?:up|down|going))", re.I)
@@ -76,6 +99,9 @@ STRONG_MARKET = re.compile(r"\b(?:(?<!on )market\b(?! mean)|trends?|trending|ris
 def rule_intents(message):
     """Intents whose regex matched, in AGENTS_ORDER. Empty means the rules can't decide."""
     found = {k for k, pattern in RULES.items() if re.search(pattern, message, re.I)}
+    if is_descriptive(message) and not ("knowledge" in found and DEFINITION_QUESTION.search(message)):
+        found.add("semantic")
+        found.discard("search")  # semantic search applies the same parsed filters (city, price, beds...) itself
     # "what does days on market mean" names a market term but asks for a definition, not statistics.
     # Keep market only on a clear statistics ask ("explain DOM and is the market rising in Irvine").
     if {"knowledge", "market"} <= found and DEFINITIONAL.search(message) and not STRONG_MARKET.search(message):
@@ -84,7 +110,7 @@ def rule_intents(message):
 
 
 def classify_with_gemini(message, client=None):
-    """One Gemini call: which of the five agents does this message need? Raises on any API error."""
+    """One Gemini call: which of the six agents does this message need? Raises on any API error."""
     from typing import List, Literal
 
     from google import genai
@@ -92,7 +118,7 @@ def classify_with_gemini(message, client=None):
     from pydantic import BaseModel
 
     class Routing(BaseModel):
-        intents: List[Literal["search", "market", "recommend", "knowledge", "email"]]
+        intents: List[Literal["search", "semantic", "market", "recommend", "knowledge", "email"]]
 
     if client is None:
         from parse_query import MODEL, load_env
@@ -103,7 +129,8 @@ def classify_with_gemini(message, client=None):
         MODEL = "mock"
     system = (
         "You route messages for a California real estate assistant. Return every agent needed:\n"
-        "search = find active listings (city, price, beds...). market = sold-price statistics, trends, inventory.\n"
+        "search = find active listings by filters (city, price, beds...). semantic = find homes by a free-text description\n"
+        "(quiet street, big backyard, good for kids). market = sold-price statistics, trends, inventory.\n"
         "recommend = listings similar to one already shown. knowledge = definitions of real estate / MLS terms.\n"
         "email = draft an email. Return an empty list if the message is none of these."
     )
@@ -179,6 +206,8 @@ def search_agent(ctx):
     if command in NEXT_COMMANDS:
         if session["last_page"] == 0:
             return {"text": "There's no search yet. Tell me a city and a budget to get started.", "data": None}
+        if session.get("semantic_query"):  # the last results were a description search: "more" continues that one
+            return _semantic_page(ctx, {f: session[f] for f in FILTER_FIELDS}, session["semantic_query"], session["last_page"] + 1)
         page = session["last_page"] + 1
     else:
         session = merge_filters(session, ctx.filters())
@@ -203,17 +232,69 @@ def search_agent(ctx):
             # An empty search must not leave the previous search's listings behind: "homes like the first one"
             # would otherwise recommend against a listing the user is no longer looking at. last_page=1 (not 0)
             # because a search did run, so "more" answers "that's all" instead of "no search yet".
-            update_session(ctx.user_id, {**filters, "last_results": [], "last_page": 1})
+            update_session(ctx.user_id, {**filters, "last_results": [], "last_page": 1, "semantic_query": None})
         text = ("That's all the listings I have for this search. Say \"reset\" to start a new one." if page > 1
                 else "No active listings match those filters. Try a higher price or fewer requirements.")
         return {"text": note + text, "data": {"listings": []}}
 
-    update_session(ctx.user_id, {**filters, "last_results": rows, "last_page": page, "asked_followup": True})
+    update_session(ctx.user_id, {**filters, "last_results": rows, "last_page": page, "asked_followup": True, "semantic_query": None})
     cards = "\n\n".join(format_property_card(r) for r in rows)
     return {
         "text": f"{note}Page {page}: {len(rows)} listings in {session['city']}\n\n{cards}\n\nSay \"more\" for the next page.",
         "data": {"listings": rows, "page": page, "filters": filters},
     }
+
+
+def filters_note(filters):
+    """'under $1,200,000, 3+ beds, pool' for every filter in force except the city, or '' if there are none."""
+    parts = []
+    if filters.get("max_price") is not None:
+        parts.append(f"under ${filters['max_price']:,.0f}")
+    for key, label in (("min_beds", "{}+ beds"), ("min_baths", "{:g}+ baths"), ("min_sqft", "{:,.0f}+ sqft")):
+        if filters.get(key) is not None:
+            parts.append(label.format(filters[key]))
+    if filters.get("property_type"):
+        parts.append(str(filters["property_type"]))
+    for key, yes, no in (("pool", "pool", "no pool"), ("view", "view", "no view")):
+        if filters.get(key) is not None:
+            parts.append(yes if filters[key] else no)
+    if filters.get("max_hoa") is not None:
+        parts.append(f"HOA up to ${filters['max_hoa']:,.0f}/mo")
+    return ", ".join(parts)
+
+
+def _semantic_page(ctx, filters, query_text, page):
+    """One page of a description search, ranked by meaning, restricted by `filters`. Saves the rows to the session."""
+    from embeddings import store as embeddings
+    from search.search_listings import format_property_card
+
+    rows = embeddings.search(query_text, top_k=PAGE_SIZE, filters=filters, offset=(page - 1) * PAGE_SIZE)
+    rows = [{k: v for k, v in r.items() if k != "L_Remarks"} for r in rows]  # remarks are long and not shown
+    where = filters["city"] or "California"
+    if not rows:
+        if page == 1:  # same rule as propertySearch: an empty search must not leave the old listings behind
+            update_session(ctx.user_id, {**filters, "last_results": [], "last_page": 1, "semantic_query": query_text})
+            text = "No active listings match that description with those filters. Try fewer requirements or another city."
+        else:
+            text = "That's all the matches I have for this description. Say \"reset\" to start a new search."
+        return {"text": text, "data": {"listings": [], "semantic": True}}
+    update_session(ctx.user_id, {**filters, "last_results": rows, "last_page": page, "asked_followup": True,
+                                 "semantic_query": query_text})
+    hint = "" if filters["city"] else "\nTip: add a city to narrow this down."
+    note = filters_note(filters)  # earlier turns' filters still apply; say so rather than narrowing silently
+    note_line = f"Using your filters: {note}. Say \"reset\" to start over.\n" if note else ""
+    cards = "\n\n".join(format_property_card(r) for r in rows)
+    return {
+        "text": f"Best matches in {where} for \"{query_text}\", page {page}:\n{note_line}\n{cards}\n\nSay \"more\" for the next page.{hint}",
+        "data": {"listings": rows, "page": page, "filters": filters, "semantic": True, "filters_note": note},
+    }
+
+
+def semantic_agent(ctx):
+    """Free-text description -> listings ranked by remark similarity, within whatever filters the message also states."""
+    session = merge_filters(get_session(ctx.user_id), ctx.filters())  # city, price, beds... said in this message or before
+    filters = {f: session[f] for f in FILTER_FIELDS}
+    return _semantic_page(ctx, filters, ctx.message, 1)
 
 
 def _trend_headline(t):
@@ -304,7 +385,7 @@ def recommend_agent(ctx):
 
 def knowledge_agent(ctx):
     from rag import index
-    from rag.answer import RateLimited, rag_answer
+    from rag.answer import RateLimited, rag_answer, to_plain_text
 
     chunks = index.retrieve(ctx.message)
     sources = ", ".join(sorted({c["source"] for c in chunks}))
@@ -312,7 +393,7 @@ def knowledge_agent(ctx):
         answer = rag_answer(ctx.message, chunks)
     except RateLimited as e:
         top = chunks[0]
-        return {"text": f"({e})\nBest matching passage [{top['source']}]: {top['text'][:400]}",
+        return {"text": f"({e})\nBest matching passage [{top['source']}]: {to_plain_text(top['text'][:400])}",
                 "data": {"chunks": chunks, "error": str(e)}}
     return {"text": f"{answer}\n(Sources: {sources})", "data": {"answer": answer, "chunks": chunks}}
 
@@ -382,7 +463,7 @@ def email_agent(ctx):
 
 
 AGENTS = {
-    "search": search_agent, "market": market_agent, "recommend": recommend_agent,
+    "search": search_agent, "semantic": semantic_agent, "market": market_agent, "recommend": recommend_agent,
     "knowledge": knowledge_agent, "email": email_agent,
 }
 
@@ -447,7 +528,7 @@ def orchestrate(message, user_id, classifier=None, parser=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Route one message across the five real estate agents.")
+    ap = argparse.ArgumentParser(description="Route one message across the six real estate agents.")
     ap.add_argument("message")
     ap.add_argument("--user", default="cli", help="user id (selects the saved session)")
     ap.add_argument("--json", action="store_true", help="print the full result as JSON")
